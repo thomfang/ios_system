@@ -38,6 +38,24 @@ bool sideLoading = false;
 // the app takes responsibility for waiting for the command to terminate.
 bool joinMainThread = true;
 bool enableLLVMInterpreter = false;
+// Verbose debug logging switch. ios_system has ~132 unconditional NSLog() tracing
+// calls ("Starting command", "Storing thread_id", "cleanup_function", ...) that fire
+// dozens of times per command from background command threads. Under Xcode runtime
+// instrumentation (Thread Performance Checker / Main Thread Checker, which inject an
+// os_log redirect hook) this high-frequency concurrent logging corrupts the hook's
+// os_unfair_lock -> _os_unfair_lock_corruption_abort. It is also wasted os_log overhead
+// in Release. Default OFF; set ios_system_verbose = true to restore all debug output.
+// All NSLog() in this file route through __ios_system_log below (gated on this flag).
+bool ios_system_verbose = false;
+static inline void __ios_system_log(NSString* format, ...) NS_FORMAT_FUNCTION(1,2);
+static inline void __ios_system_log(NSString* format, ...) {
+    if (!ios_system_verbose) { return; }
+    va_list args;
+    va_start(args, format);
+    NSLogv(format, args);
+    va_end(args);
+}
+#define NSLog(...) __ios_system_log(__VA_ARGS__)
 static NSString* ios_bookmarkDictionaryName = @"bookmarkNames";
 // Include file for getrlimit/setrlimit:
 #include <sys/resource.h>
