@@ -219,7 +219,7 @@ void newPreviousDirectory(void) {
 // We do not recycle process ids too quickly to avoid collisions.
 void storeEnvironment(char* envp[]);
 static inline const pid_t ios_nextAvailablePid(void) {
-    while (cleanup_counter > 0) { } // Don't start a command while another is ending.
+    while (cleanup_counter > 0) { usleep(200); } // Don't start a command while another is ending.
     // fprintf(stderr, "Locking in ios_nextAvailablePid\n");
     pthread_mutex_lock(&pid_mtx);
     char** currentEnvironment = environmentVariables(current_pid);
@@ -666,6 +666,16 @@ pid_t vfork(void) { return ios_nextAvailablePid(); }
 
 // simple replacement of waitpid for swift programs
 // We use "optnone" to prevent optimization, otherwise the while loops never end.
+//
+// 孤立 pid 兜底(F1.5): sh 的 mini-shell 不真正 fork，内层命令经 run_function 才把
+// 线程登记到「当时的全局 current_pid」。频繁/管道派发下,预先 ios_fork() 出来的 pid
+// 可能因 current_pid 竞态被孤立——线程把自己登记到了别的 pid,该 pid 的 thread_ids
+// 永远停在 -1(已分配、从未启动),于是 ios_waitpid 永久等待(F1 前是满速自旋、200%
+// 不降;F1 后是永久休眠不返回、线程泄漏)。此处对「持续 -1」计数兜底退出:正常命令
+// 的 -1 窗口只有亚毫秒级(线程在 ios_waitpid 调用前就已 pthread_create 成功,
+// run_function 一进来即 storeThreadId),持续数秒的 -1 必然是孤立 pid。运行中的命令
+// 是 >0,永不触发,故绝不会打断真实命令。
+#define IOS_WAITPID_NOTSTARTED_MAX_POLLS 6000 // ≈ 3s @ usleep(500)
 __attribute__ ((optnone)) void ios_waitpid(pid_t pid) {
     
     executeWebAssemblyCommandsInOrder();
@@ -675,15 +685,30 @@ __attribute__ ((optnone)) void ios_waitpid(pid_t pid) {
     if ((pid == -1) || (pid == 0)) {
         threadToWaitFor = ios_getLastThreadId();
         while (threadToWaitFor != 0) {
+            // 让出 CPU，避免忙轮询把整个核吃满(见 F1 修复)
+            usleep(500);
             threadToWaitFor = ios_getLastThreadId();
         }
         return;
     }
     // New system: thread Id is store with pid:
+    int notStartedPolls = 0; // 连续处于 -1(未启动)态的轮询次数
     threadToWaitFor = ios_getThreadId(pid);
     while (threadToWaitFor != 0) {
         // -1: not started, >0 started, not finished, 0: finished
+        // 让出 CPU，避免忙轮询把整个核吃满(见 F1 修复)
+        usleep(500);
         threadToWaitFor = ios_getThreadId(pid);
+        if (threadToWaitFor == (pthread_t)(-1)) {
+            // 仅「从未启动」态累加;一旦线程真正启动(>0)立即清零
+            if (++notStartedPolls > IOS_WAITPID_NOTSTARTED_MAX_POLLS) {
+                // 孤立 pid 兜底:此 pid 的线程始终没登记进来,不会再有人清零它。
+                // 直接返回,避免永久阻塞/泄漏。只在从未启动态触发,不影响运行中命令。
+                break;
+            }
+        } else {
+            notStartedPolls = 0;
+        }
     }
     // fprintf(stderr, "Returning from ios_waitpid for %d \n", pid);
     return;
