@@ -1,0 +1,13 @@
+--- a/build-libssl.sh
++++ b/build-libssl.sh
+@@ -180,9 +180,8 @@
+ # Cleanup and bookkeeping at end of build loop
+ finish_build_loop()
+ {
+-  # Return to ${CURRENTPATH} and remove source dir
++  # Keep the configured source tree; openssl_cli relinks its apps objects.
+   cd "${CURRENTPATH}"
+-  rm -r "${SOURCEDIR}"
+
+   # Add references to library files to relevant arrays
+   if [[ "${PLATFORM}" == iPhone* ]]; then

@@ -1,0 +1,56 @@
+--- a/apps/apps.h
++++ b/apps/apps.h
+@@ -29,6 +29,25 @@
+ # include <openssl/engine.h>
+ # include <openssl/ocsp.h>
+ # include <signal.h>
++
++/* Commands run in-process, so use ios_system's thread-local streams and
++ * terminate only the current command thread. */
++extern __thread FILE *thread_stdin;
++extern __thread FILE *thread_stdout;
++extern __thread FILE *thread_stderr;
++extern void ios_exit(int error_code) __attribute__((noreturn));
++
++# undef stdin
++# undef stdout
++# undef stderr
++# define stdin thread_stdin
++# define stdout thread_stdout
++# define stderr thread_stderr
++# define printf(...) fprintf(thread_stdout, __VA_ARGS__)
++# define perror(message) fprintf(thread_stderr, "%s: %s\n", (message), strerror(errno))
++# define exit ios_exit
++# define _exit ios_exit
++# define abort() ios_exit(1)
+
+ # if defined(OPENSSL_SYS_WIN32) || defined(OPENSSL_SYS_WINCE)
+ #  define openssl_fdset(a,b) FD_SET((unsigned int)a, b)
+--- a/apps/ocsp.c
++++ b/apps/ocsp.c
+@@ -33,6 +33,11 @@
+ #include <openssl/x509v3.h>
+ #include <openssl/rand.h>
+
++#if defined(__APPLE__)
++# undef HAVE_FORK
++# define HAVE_FORK 0
++#endif
++
+ #ifndef HAVE_FORK
+ #if defined(OPENSSL_SYS_VMS) || defined(OPENSSL_SYS_WINDOWS)
+ # define HAVE_FORK 0
+--- a/apps/speed.c
++++ b/apps/speed.c
+@@ -99,6 +99,11 @@
+ #endif
+ #include <openssl/modes.h>
+
++#if defined(__APPLE__)
++# undef HAVE_FORK
++# define HAVE_FORK 0
++#endif
++
+ #ifndef HAVE_FORK
+ # if defined(OPENSSL_SYS_VMS) || defined(OPENSSL_SYS_WINDOWS) || defined(OPENSSL_SYS_VXWORKS)
+ #  define HAVE_FORK 0

@@ -12,6 +12,7 @@ let platforms: [Platform] = [.iPhoneOS, .iPhoneSimulator, .Catalyst]
 
 let allSchemes = [
     "ios_system",
+    "openssl_cli",
     "awk",
     "curl_ios", 
     "files",
@@ -36,12 +37,16 @@ if args.count > 1 && args[1] != "all" {
 var checksums: [[String?]] = []
 
 for scheme in schemes {
-    try xcxcf(
-        dirPath: ".build",
-        project: "ios_system",
-        scheme: scheme,
-        platforms: platforms.map { ($0, excludedArchs: []) }
-    )
+    if scheme == "openssl_cli" {
+        try sh("bash scripts/build_openssl_cli.sh")
+    } else {
+        try xcxcf(
+            dirPath: ".build",
+            project: "ios_system",
+            scheme: scheme,
+            platforms: platforms.map { ($0, excludedArchs: []) }
+        )
+    }
 
     try cd(".build") {
         let zip = "\(scheme).xcframework.zip"
@@ -63,4 +68,3 @@ Release notes:
 """
 
 try write(content: releaseNotes, atPath: ".build/release.md")
-

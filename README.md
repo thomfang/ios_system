@@ -50,6 +50,13 @@ Your Mileage May Vary. Note that iOS already defines `$HOME` and `$PATH`.
 
 Type `swift run --package-path xcfs build`. This will download all the requirements (`libssh2` and `openssl`) and build all the ios_system XcFrameworks, in the `.build` directory.
 
+The build also produces `openssl_cli.xcframework`, a full OpenSSL 1.1.1w
+command-line frontend for iOS device and arm64 simulator. It is linked
+dynamically against the release's `openssl.framework` and
+`ios_system.framework`; embed all three frameworks, but do not link the app
+target against `openssl_cli.xcframework` because it exports `main` for dynamic
+command dispatch.
+
 **The hard way:**
 
 - Open the Xcode project `ios_system.xcodeproj` and hit build. This will create the `ios_system` framework, ready to be included in your own projects. 
