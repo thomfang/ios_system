@@ -1,0 +1,653 @@
+diff --git a/src/eval.c b/src/eval.c
+index d4190f9..38f288c 100644
+--- a/src/eval.c
++++ b/src/eval.c
+@@ -72,6 +72,62 @@ STATIC int skipcount;		/* number of levels to skip */
+ MKINIT int loopnest;		/* current loop nesting level */
+ static int funcline;		/* starting line number of current function, or 0 if not in a function */
+ 
++#ifdef __APPLE__
++#define EV_IOS_PIPE 04
++
++struct ios_pipeline_state {
++	pid_t *pids;
++	int count;
++	int capacity;
++};
++
++static __thread struct ios_pipeline_state *ios_current_pipeline;
++
++static void ios_restore_interactive(int interactive)
++{
++	if (interactive)
++		ios_startInteractive();
++	else
++		ios_stopInteractive();
++}
++
++static int ios_run_external(char **argv, int flags)
++{
++	int interactive = ios_storeInteractive();
++	pid_t pid;
++
++	if (flags & EV_IOS_PIPE) {
++		struct ios_pipeline_state *pipeline = ios_current_pipeline;
++
++		pid = ios_fork();
++		ios_execv(argv[0], argv);
++		while (ios_getThreadId(pid) == (pthread_t)-1)
++			usleep(100);
++		if (pipeline != NULL) {
++			if (pipeline->count == pipeline->capacity) {
++				int capacity = pipeline->capacity ? pipeline->capacity * 2 : 4;
++				pid_t *pids = realloc(pipeline->pids, sizeof(*pids) * capacity);
++
++				if (pids == NULL)
++					sh_error("Out of memory");
++				pipeline->pids = pids;
++				pipeline->capacity = capacity;
++			}
++			pipeline->pids[pipeline->count++] = pid;
++		} else {
++			ios_waitpid(pid);
++		}
++		return 0;
++	}
++
++	pid = ios_fork();
++	ios_execv(argv[0], argv);
++	ios_waitpid(pid);
++	ios_restore_interactive(interactive);
++	return ios_getCommandStatus();
++}
++#endif
++
+ 
+ char *commandname;
+ int exitstatus;			/* exit status of last command */
+@@ -545,6 +601,58 @@ expredir(union node *n)
+ STATIC int
+ evalpipe(union node *n, int flags)
+ {
++#ifdef __APPLE__
++	struct nodelist **commands;
++	struct nodelist *lp;
++	int pip[2];
++	int command_count = 0;
++	int interactive;
++	int status = 0;
++	int status_pid_index = -1;
++	int i;
++	struct ios_pipeline_state pipeline = { 0 };
++	struct ios_pipeline_state *previous_pipeline;
++
++	for (lp = n->npipe.cmdlist; lp; lp = lp->next)
++		command_count++;
++	commands = malloc(sizeof(*commands) * command_count);
++	if (commands == NULL)
++		sh_error("Out of memory");
++	for (lp = n->npipe.cmdlist, i = 0; lp; lp = lp->next)
++		commands[i++] = lp;
++
++	flags &= ~EV_EXIT;
++	interactive = ios_storeInteractive();
++	previous_pipeline = ios_current_pipeline;
++	ios_current_pipeline = &pipeline;
++	for (i = command_count - 1; i > 0; i--) {
++		if (pipe(pip) < 0)
++			sh_error("Pipe call failed");
++		ios_dup2(pip[0], STDIN_FILENO);
++		if (i == command_count - 1) {
++			status = evaltree(commands[i]->n, flags | EV_IOS_PIPE);
++			if (pipeline.count > 0)
++				status_pid_index = pipeline.count - 1;
++		} else {
++			evaltree(commands[i]->n, flags | EV_IOS_PIPE);
++		}
++		ios_dup2(pip[1], STDOUT_FILENO);
++	}
++	evaltree(commands[0]->n, flags | EV_IOS_PIPE);
++	ios_current_pipeline = previous_pipeline;
++	if (status_pid_index >= 0) {
++		ios_waitpid(pipeline.pids[status_pid_index]);
++		status = ios_getCommandStatus();
++	}
++	for (i = 0; i < pipeline.count; i++) {
++		if (i != status_pid_index)
++			ios_waitpid(pipeline.pids[i]);
++	}
++	ios_restore_interactive(interactive);
++	free(pipeline.pids);
++	free(commands);
++	return status;
++#else
+ 	struct job *jp;
+ 	struct nodelist *lp;
+ 	int pipelen;
+@@ -597,6 +705,7 @@ evalpipe(union node *n, int flags)
+ 	INTON;
+ 
+ 	return status;
++#endif
+ }
+ 
+ 
+@@ -611,6 +720,32 @@ evalpipe(union node *n, int flags)
+ void
+ evalbackcmd(union node *n, struct backcmd *result)
+ {
++#ifdef __APPLE__
++	int pip[2];
++	FILE *old_stdout;
++	FILE *capture_stdout;
++
++	result->fd = -1;
++	result->buf = NULL;
++	result->nleft = 0;
++	result->jp = NULL;
++	if (n == NULL)
++		return;
++	if (pipe(pip) < 0)
++		sh_error("Pipe call failed");
++
++	old_stdout = thread_stdout;
++	capture_stdout = fdopen(pip[1], "w");
++	if (capture_stdout == NULL)
++		sh_error("fdopen failed");
++	thread_stdout = capture_stdout;
++	ifsfree();
++	evaltree(n, 0);
++	fflush(capture_stdout);
++	fclose(capture_stdout);
++	thread_stdout = old_stdout;
++	result->fd = pip[0];
++#else
+ 	int pip[2];
+ 	struct job *jp;
+ 
+@@ -643,6 +778,7 @@ evalbackcmd(union node *n, struct backcmd *result)
+ out:
+ 	TRACE(("evalbackcmd done: fd=%d buf=0x%x nleft=%d jp=0x%x\n",
+ 		result->fd, result->buf, result->nleft, result->jp));
++#endif
+ }
+ 
+ static struct strlist *fill_arglist(struct arglist *arglist,
+@@ -866,7 +1002,11 @@ bail:
+ 	if (cmdentry.cmdtype != CMDBUILTIN ||
+ 	    !(cmdentry.u.cmd->flags & BUILTIN_REGULAR)) {
+ 		path = unlikely(path) ? path : pathval();
++#ifdef __APPLE__
++		find_command(argv[0], &cmdentry, cmd_flag, path);
++#else
+ 		find_command(argv[0], &cmdentry, cmd_flag | DO_ERR, path);
++#endif
+ 	}
+ 
+ 	jp = NULL;
+@@ -874,13 +1014,22 @@ bail:
+ 	/* Execute the command. */
+ 	switch (cmdentry.cmdtype) {
+ 	case CMDUNKNOWN:
++#ifdef __APPLE__
++		status = ios_run_external(argv, flags);
++		break;
++#else
+ 		status = 127;
+ #ifdef FLUSHERR
+ 		flushout(&errout);
+ #endif
+ 		goto bail;
++#endif
+ 
+ 	default:
++#ifdef __APPLE__
++		status = ios_run_external(argv, flags);
++		break;
++#else
+ 		/* Fork off a child process if necessary. */
+ 		if (!(flags & EV_EXIT) || have_traps()) {
+ 			INTOFF;
+@@ -889,6 +1038,7 @@ bail:
+ 		}
+ 		shellexec(argv, path, cmdentry.u.index);
+ 		/* NOTREACHED */
++#endif
+ 
+ 	case CMDBUILTIN:
+ 		if (evalbltin(cmdentry.u.cmd, argc, argv, flags) &&
+@@ -896,15 +1046,23 @@ bail:
+ raise:
+ 			longjmp(handler->loc, 1);
+ 		}
++#ifdef __APPLE__
++		status = exitstatus;
++#endif
+ 		break;
+ 
+ 	case CMDFUNCTION:
+ 		if (evalfun(cmdentry.u.func, argc, argv, flags))
+ 			goto raise;
++#ifdef __APPLE__
++		status = exitstatus;
++#endif
+ 		break;
+ 	}
+ 
++#ifndef __APPLE__
+ 	status = waitforjob(jp);
++#endif
+ 	FORCEINTON;
+ 
+ out:
+@@ -931,6 +1089,11 @@ evalbltin(const struct builtincmd *cmd, int argc, char **argv, int flags)
+ 	struct jmploc jmploc;
+ 	int status;
+ 	int i;
++#ifdef __APPLE__
++	FILE *old_stdin = NULL;
++	FILE *old_stdout = NULL;
++	FILE *old_stderr = NULL;
++#endif
+ 
+ 	savecmdname = commandname;
+ 	savehandler = handler;
+@@ -942,8 +1105,31 @@ evalbltin(const struct builtincmd *cmd, int argc, char **argv, int flags)
+ 	optptr = NULL;			/* initialize nextopt */
+ 	if (cmd == EVALCMD)
+ 		status = evalcmd(argc, argv, flags);
+-	else
++	else {
++#ifdef __APPLE__
++		ios_activateChildStreams(&old_stdin, &old_stdout, &old_stderr);
++#endif
+ 		status = (*cmd->builtin)(argc, argv);
++#ifdef __APPLE__
++		flushall();
++		if (old_stdin) {
++			fflush(thread_stdin);
++			thread_stdin = old_stdin;
++		}
++		if (old_stderr) {
++			if (thread_stderr != thread_stdout) {
++				fflush(thread_stderr);
++				fclose(thread_stderr);
++			}
++			thread_stderr = old_stderr;
++		}
++		if (old_stdout) {
++			fflush(thread_stdout);
++			fclose(thread_stdout);
++			thread_stdout = old_stdout;
++		}
++#endif
++	}
+ 	flushall();
+ 	if (outerr(out1))
+ 		sh_warnx("%s: I/O error", commandname);
+@@ -1116,7 +1302,11 @@ execcmd(int argc, char **argv)
+ 		iflag = 0;		/* exit on error */
+ 		mflag = 0;
+ 		optschanged();
++#ifdef __APPLE__
++		return ios_run_external(argv + 1, 0);
++#else
+ 		shellexec(argv + 1, pathval(), 0);
++#endif
+ 	}
+ 	return 0;
+ }
+diff --git a/src/exec.c b/src/exec.c
+index 87354d4..4af0d80 100644
+--- a/src/exec.c
++++ b/src/exec.c
+@@ -88,6 +88,7 @@ struct tblentry {
+ 
+ STATIC struct tblentry *cmdtable[CMDTABLESIZE];
+ STATIC int builtinloc = -1;		/* index in path of %builtin, or -1 */
++struct tblentry **lastcmdentry;
+ 
+ 
+ STATIC void tryexec(char *, char **, char **);
+@@ -621,6 +622,28 @@ clearcmdentry(void)
+ }
+ 
+ 
++void
++resetcmdtable(void)
++{
++	struct tblentry **tblp;
++	struct tblentry *cmdp;
++
++	INTOFF;
++	for (tblp = cmdtable; tblp < &cmdtable[CMDTABLESIZE]; tblp++) {
++		while ((cmdp = *tblp) != NULL) {
++			*tblp = cmdp->next;
++			if (cmdp->cmdtype == CMDFUNCTION)
++				freefunc(cmdp->param.func);
++			ckfree(cmdp);
++		}
++	}
++	builtinloc = -1;
++	lastcmdentry = NULL;
++	pathopt = NULL;
++	INTON;
++}
++
++
+ 
+ /*
+  * Locate a command in the command hash table.  If "add" is nonzero,
+@@ -632,9 +655,6 @@ clearcmdentry(void)
+  * Interrupts must be off if called with add != 0.
+  */
+ 
+-struct tblentry **lastcmdentry;
+-
+-
+ STATIC struct tblentry *
+ cmdlookup(const char *name, int add)
+ {
+diff --git a/src/exec.h b/src/exec.h
+index 423b07e..47722f2 100644
+--- a/src/exec.h
++++ b/src/exec.h
+@@ -70,6 +70,7 @@ void find_command(char *, struct cmdentry *, int, const char *);
+ struct builtincmd *find_builtin(const char *);
+ void hashcd(void);
+ void changepath(const char *);
++void resetcmdtable(void);
+ #ifdef notdef
+ void getcmdentry(char *, struct cmdentry *);
+ #endif
+diff --git a/src/expand.c b/src/expand.c
+index 1730670..c15c2ac 100644
+--- a/src/expand.c
++++ b/src/expand.c
+@@ -167,12 +167,16 @@ esclen(const char *start, const char *p) {
+ 
+ static inline const char *getpwhome(const char *name)
+ {
++#ifdef __APPLE__
++	return ios_expandtilde(name);
++#else
+ #ifdef HAVE_GETPWNAM
+ 	struct passwd *pw = getpwnam(name);
+ 	return pw ? pw->pw_dir : 0;
+ #else
+ 	return 0;
+ #endif
++#endif
+ }
+ 
+ 
+@@ -485,17 +489,23 @@ expbackq(union node *cmd, int flag)
+ 	char buf[128];
+ 	char *p;
+ 	char *dest;
++	char *saveexpdest;
++	struct nodelist *saveargbackq;
+ 	int startloc;
+ 	struct stackmark smark;
+ 
+ 	if (flag & EXP_DISCARD)
+ 		goto out;
+ 
++	saveexpdest = expdest;
++	saveargbackq = argbackq;
+ 	INTOFF;
+ 	startloc = expdest - (char *)stackblock();
+ 	pushstackmark(&smark, startloc);
+ 	evalbackcmd(cmd, (struct backcmd *) &in);
+ 	popstackmark(&smark);
++	expdest = saveexpdest;
++	argbackq = saveargbackq;
+ 
+ 	p = in.buf;
+ 	i = in.nleft;
+@@ -519,7 +529,11 @@ read:
+ 		ckfree(in.buf);
+ 	if (in.fd >= 0) {
+ 		close(in.fd);
++#ifdef __APPLE__
++		back_exitstatus = exitstatus;
++#else
+ 		back_exitstatus = waitforjob(in.jp);
++#endif
+ 	}
+ 	INTON;
+ 
+diff --git a/src/main.c b/src/main.c
+index 7a28534..cdd9ad5 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -59,6 +59,7 @@
+ #include "mystring.h"
+ #include "exec.h"
+ #include "cd.h"
++#include "alias.h"
+ 
+ #define PROFILE 0
+ 
+@@ -89,6 +90,9 @@ int main(int, char **);
+ int
+ main(int argc, char **argv)
+ {
++#ifdef __APPLE__
++	static int initialized;
++#endif
+ 	char *shinit;
+ 	volatile int state;
+ 	struct stackmark smark;
+@@ -138,6 +142,22 @@ main(int argc, char **argv)
+ 			goto state4;
+ 	}
+ 	handler = &main_handler;
++#ifdef __APPLE__
++	if (initialized) {
++		exitreset();
++		reset();
++		forkreset();
++		rmaliases();
++		resetcmdtable();
++		if (shellparam.malloc)
++			freeparam(&shellparam);
++		memset(&shellparam, 0, sizeof(shellparam));
++		resetvar();
++		resetstack();
++	} else {
++		initialized = 1;
++	}
++#endif
+ #ifdef DEBUG
+ 	opentrace();
+ 	trputs("Shell args:  ");  trargs(argv);
+diff --git a/src/memalloc.c b/src/memalloc.c
+index 60637da..940ec97 100644
+--- a/src/memalloc.c
++++ b/src/memalloc.c
+@@ -191,6 +191,24 @@ popstackmark(struct stackmark *mark)
+ }
+ 
+ 
++void
++resetstack(void)
++{
++	struct stack_block *sp;
++
++	INTOFF;
++	while (stackp != &stackbase) {
++		sp = stackp;
++		stackp = sp->prev;
++		ckfree(sp);
++	}
++	stacknxt = stackbase.space;
++	stacknleft = MINSIZE;
++	sstrend = stackbase.space + MINSIZE;
++	INTON;
++}
++
++
+ /*
+  * When the parser reads in a string, it wants to stick the string on the
+  * stack and only adjust the stack pointer when it knows how big the
+diff --git a/src/memalloc.h b/src/memalloc.h
+index b9adf76..9a35429 100644
+--- a/src/memalloc.h
++++ b/src/memalloc.h
+@@ -56,6 +56,7 @@ void stunalloc(pointer);
+ void pushstackmark(struct stackmark *mark, size_t len);
+ void setstackmark(struct stackmark *);
+ void popstackmark(struct stackmark *);
++void resetstack(void);
+ void *growstackstr(void);
+ char *growstackto(size_t len);
+ char *makestrspace(size_t, char *);
+diff --git a/src/redir.c b/src/redir.c
+index 895140c..1ea1640 100644
+--- a/src/redir.c
++++ b/src/redir.c
+@@ -141,11 +141,14 @@ redirect(union node *redir, int flags)
+ 		fd = n->nfile.fd;
+ 
+ 		if (sv) {
++#ifndef __APPLE__
+ 			int closed;
++#endif
+ 
+ 			p = &sv->renamed[fd];
+ 			i = *p;
+ 
++#ifndef __APPLE__
+ 			closed = update_closed_redirs(fd, newfd);
+ 
+ 			if (likely(i == EMPTY)) {
+@@ -155,6 +158,10 @@ redirect(union node *redir, int flags)
+ 					fd = -1;
+ 				}
+ 			}
++#else
++			if (likely(i == EMPTY))
++				i = CLOSED;
++#endif
+ 
+ 			*p = i;
+ 		}
+@@ -291,7 +298,9 @@ dupredirect(redir, f)
+ 	} else if (dup2(f, fd) < 0)
+ 		err = errno;
+ 
++#ifndef __APPLE__
+ 	close(f);
++#endif
+ 	if (err < 0)
+ 		goto err;
+ 
+@@ -362,11 +371,14 @@ popredir(int drop)
+ 	INTOFF;
+ 	rp = redirlist;
+ 	for (i = 0 ; i < 10 ; i++) {
++#ifndef __APPLE__
+ 		int closed;
++#endif
+ 
+ 		if (rp->renamed[i] == EMPTY)
+ 			continue;
+ 
++#ifndef __APPLE__
+ 		closed = drop ? 1 : update_closed_redirs(i, rp->renamed[i]);
+ 
+ 		switch (rp->renamed[i]) {
+@@ -380,6 +392,7 @@ popredir(int drop)
+ 			close(rp->renamed[i]);
+ 			break;
+ 		}
++#endif
+ 	}
+ 	redirlist = rp->next;
+ 	ckfree(rp);
+diff --git a/src/var.c b/src/var.c
+index ef9c2bd..6864f7f 100644
+--- a/src/var.c
++++ b/src/var.c
+@@ -104,6 +104,8 @@ struct var varinit[] = {
+ };
+ 
+ STATIC struct var *vartab[VTABSIZE];
++static struct var varinit_template[sizeof(varinit) / sizeof(varinit[0])];
++static int varinit_template_ready;
+ 
+ STATIC struct var **hashvar(const char *);
+ STATIC int vpcmp(const void *, const void *);
+@@ -167,6 +169,11 @@ initvar(void)
+ 	struct var *end;
+ 	struct var **vpp;
+ 
++	if (!varinit_template_ready) {
++		memcpy(varinit_template, varinit, sizeof(varinit));
++		varinit_template_ready = 1;
++	}
++
+ 	vp = varinit;
+ 	end = vp + sizeof(varinit) / sizeof(varinit[0]);
+ 	do {
+@@ -181,6 +188,42 @@ initvar(void)
+ 		vps1.text = "PS1=# ";
+ }
+ 
++
++void
++resetvar(void)
++{
++	struct var **vpp;
++	struct var *vp;
++	struct var *next;
++	struct var *item;
++	struct var *end;
++	int is_static;
++
++	if (!varinit_template_ready)
++		return;
++
++	unwindlocalvars(0);
++	end = varinit + sizeof(varinit) / sizeof(varinit[0]);
++	for (vpp = vartab; vpp < vartab + VTABSIZE; vpp++) {
++		for (vp = *vpp; vp; vp = next) {
++			next = vp->next;
++			is_static = 0;
++			for (item = varinit; item < end; item++) {
++				if (vp == item) {
++					is_static = 1;
++					break;
++				}
++			}
++			if (!(vp->flags & (VTEXTFIXED | VSTACK)))
++				ckfree((char *)vp->text);
++			if (!is_static)
++				ckfree(vp);
++		}
++		*vpp = NULL;
++	}
++	memcpy(varinit, varinit_template, sizeof(varinit));
++}
++
+ /*
+  * Set the value of a variable.  The flags argument is ored with the
+  * flags of the variable.  If val is NULL, the variable is unset.
+diff --git a/src/var.h b/src/var.h
+index aa7575a..c93d42a 100644
+--- a/src/var.h
++++ b/src/var.h
+@@ -135,6 +135,7 @@ extern char linenovar[];
+ #define mpathset()	((vmpath.flags & VUNSET) == 0)
+ 
+ void initvar(void);
++void resetvar(void);
+ struct var *setvar(const char *name, const char *val, int flags);
+ intmax_t setvarint(const char *, intmax_t, int);
+ struct var *setvareq(char *s, int flags);
+@@ -166,4 +167,3 @@ static inline char *bltinlookup(const char *name)
+ 	return lookupvar(name);
+ }
+ 
+-

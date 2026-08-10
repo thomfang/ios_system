@@ -75,6 +75,66 @@ jobs:
         asset_path: .build/openssl_cli.xcframework.zip
         asset_name: openssl_cli.xcframework.zip
         asset_content_type: application/zip
+    - name: Upload dash.xcframework
+      id: upload-dash
+      uses: actions/upload-release-asset@v1
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        upload_url: ${{ steps.create_release.outputs.upload_url }}
+        asset_path: .build/dash.xcframework.zip
+        asset_name: dash.xcframework.zip
+        asset_content_type: application/zip
+    - name: Upload dashA.xcframework
+      id: upload-dash-a
+      uses: actions/upload-release-asset@v1
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        upload_url: ${{ steps.create_release.outputs.upload_url }}
+        asset_path: .build/dashA.xcframework.zip
+        asset_name: dashA.xcframework.zip
+        asset_content_type: application/zip
+    - name: Upload dashB.xcframework
+      id: upload-dash-b
+      uses: actions/upload-release-asset@v1
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        upload_url: ${{ steps.create_release.outputs.upload_url }}
+        asset_path: .build/dashB.xcframework.zip
+        asset_name: dashB.xcframework.zip
+        asset_content_type: application/zip
+    - name: Upload dashC.xcframework
+      id: upload-dash-c
+      uses: actions/upload-release-asset@v1
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        upload_url: ${{ steps.create_release.outputs.upload_url }}
+        asset_path: .build/dashC.xcframework.zip
+        asset_name: dashC.xcframework.zip
+        asset_content_type: application/zip
+    - name: Upload dashD.xcframework
+      id: upload-dash-d
+      uses: actions/upload-release-asset@v1
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        upload_url: ${{ steps.create_release.outputs.upload_url }}
+        asset_path: .build/dashD.xcframework.zip
+        asset_name: dashD.xcframework.zip
+        asset_content_type: application/zip
+    - name: Upload dashE.xcframework
+      id: upload-dash-e
+      uses: actions/upload-release-asset@v1
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        upload_url: ${{ steps.create_release.outputs.upload_url }}
+        asset_path: .build/dashE.xcframework.zip
+        asset_name: dashE.xcframework.zip
+        asset_content_type: application/zip
     - name: Upload awk.xcframework
       id: upload-awk
       uses: actions/upload-release-asset@v1
