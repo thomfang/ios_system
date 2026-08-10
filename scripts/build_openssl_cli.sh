@@ -98,6 +98,7 @@ build_slice() {
 
     mkdir -p "$framework_dir"
     cp "$SCRIPT_DIR/openssl_cli/Info.plist" "$framework_dir/Info.plist"
+    cp "$SCRIPT_DIR/openssl_cli/openssl.cnf" "$framework_dir/openssl.cnf"
     /usr/libexec/PlistBuddy -c "Add :CFBundleSupportedPlatforms array" "$framework_dir/Info.plist"
     /usr/libexec/PlistBuddy -c "Add :CFBundleSupportedPlatforms:0 string $platform_name" "$framework_dir/Info.plist"
 

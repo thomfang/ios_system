@@ -54,3 +54,138 @@
  #ifndef HAVE_FORK
  # if defined(OPENSSL_SYS_VMS) || defined(OPENSSL_SYS_WINDOWS) || defined(OPENSSL_SYS_VXWORKS)
  #  define HAVE_FORK 0
+--- a/apps/apps.c
++++ b/apps/apps.c
+@@ -534,6 +534,7 @@ int add_oid_section(CONF *conf)
+     STACK_OF(CONF_VALUE) *sktmp;
+     CONF_VALUE *cnf;
+     int i;
++    int existing_nid;
+
+     if ((p = NCONF_get_string(conf, NULL, "oid_section")) == NULL) {
+         ERR_clear_error();
+@@ -545,6 +546,12 @@ int add_oid_section(CONF *conf)
+     }
+     for (i = 0; i < sk_CONF_VALUE_num(sktmp); i++) {
+         cnf = sk_CONF_VALUE_value(sktmp, i);
++        existing_nid = OBJ_sn2nid(cnf->name);
++        if (existing_nid != NID_undef
++                && existing_nid == OBJ_txt2nid(cnf->value)) {
++            continue;
++        }
++
+         if (OBJ_create(cnf->value, cnf->name, cnf->name) == NID_undef) {
+             BIO_printf(bio_err, "problem creating object %s=%s\n",
+                        cnf->name, cnf->value);
+--- a/apps/openssl.c
++++ b/apps/openssl.c
+@@ -18,6 +18,9 @@
+ #include <openssl/x509.h>
+ #include <openssl/pem.h>
+ #include <openssl/ssl.h>
++#if defined(__APPLE__)
++# include <dlfcn.h>
++#endif
+ #ifndef OPENSSL_NO_ENGINE
+ # include <openssl/engine.h>
+ #endif
+@@ -73,15 +76,27 @@
+     dc->columns = (80 - 1) / dc->width;
+ }
+
+-static int apps_startup(void)
++static int apps_startup(const char *config_file)
+ {
++    OPENSSL_INIT_SETTINGS *settings = NULL;
++    int initialized;
++
+ #ifdef SIGPIPE
+     signal(SIGPIPE, SIG_IGN);
+ #endif
+
++    settings = OPENSSL_INIT_new();
++    if (settings == NULL
++            || !OPENSSL_INIT_set_config_filename(settings, config_file)) {
++        OPENSSL_INIT_free(settings);
++        return 0;
++    }
++
+     /* Set non-default library initialisation settings */
+-    if (!OPENSSL_init_ssl(OPENSSL_INIT_ENGINE_ALL_BUILTIN
+-                          | OPENSSL_INIT_LOAD_CONFIG, NULL))
++    initialized = OPENSSL_init_ssl(OPENSSL_INIT_ENGINE_ALL_BUILTIN
++                                   | OPENSSL_INIT_LOAD_CONFIG, settings);
++    OPENSSL_INIT_free(settings);
++    if (!initialized)
+         return 0;
+
+     setup_ui_method();
+@@ -93,17 +108,51 @@
+ {
+     destroy_ui_method();
+     destroy_prefix_method();
++}
++
++#if defined(__APPLE__)
++static char *make_framework_config_name(void)
++{
++    Dl_info info;
++    const char *separator;
++    size_t directory_len, len;
++    char *p;
++
++    if (dladdr((const void *)&make_framework_config_name, &info) == 0
++            || info.dli_fname == NULL)
++        return NULL;
++
++    separator = strrchr(info.dli_fname, '/');
++    if (separator == NULL)
++        return NULL;
++
++    directory_len = (size_t)(separator - info.dli_fname);
++    len = directory_len + 1 + strlen(OPENSSL_CONF) + 1;
++    p = app_malloc(len, "framework config filename buffer");
++    memcpy(p, info.dli_fname, directory_len);
++    p[directory_len] = '\0';
++    strcat(p, "/");
++    strcat(p, OPENSSL_CONF);
++    return p;
+ }
++#endif
+
+ static char *make_config_name(void)
+ {
+     const char *t;
++#if !defined(__APPLE__)
+     size_t len;
++#endif
+     char *p;
+
+     if ((t = getenv("OPENSSL_CONF")) != NULL)
+         return OPENSSL_strdup(t);
+
++#if defined(__APPLE__)
++    if ((p = make_framework_config_name()) != NULL)
++        return p;
++    return OPENSSL_strdup(OPENSSL_CONF);
++#else
+     t = X509_get_default_cert_area();
+     len = strlen(t) + 1 + strlen(OPENSSL_CONF) + 1;
+     p = app_malloc(len, "config filename buffer");
+@@ -114,6 +163,7 @@
+     strcat(p, OPENSSL_CONF);
+
+     return p;
++#endif
+ }
+
+ int main(int argc, char *argv[])
+@@ -154,7 +204,7 @@
+         return 1;
+     }
+
+-    if (!apps_startup()) {
++    if (!apps_startup(default_config_file)) {
+         BIO_printf(bio_err,
+                    "FATAL: Startup failure (dev note: apps_startup() failed)\n");
+         ERR_print_errors(bio_err);
