@@ -1,16 +1,21 @@
 diff --git a/src/eval.c b/src/eval.c
-index d4190f9..38f288c 100644
+index d4190f9..261cbd0 100644
 --- a/src/eval.c
 +++ b/src/eval.c
-@@ -72,6 +72,62 @@ STATIC int skipcount;		/* number of levels to skip */
+@@ -72,6 +72,101 @@ STATIC int skipcount;		/* number of levels to skip */
  MKINIT int loopnest;		/* current loop nesting level */
  static int funcline;		/* starting line number of current function, or 0 if not in a function */
  
 +#ifdef __APPLE__
 +#define EV_IOS_PIPE 04
 +
++struct ios_child {
++	pid_t pid;
++	int managed;
++};
++
 +struct ios_pipeline_state {
-+	pid_t *pids;
++	struct ios_child *children;
 +	int count;
 +	int capacity;
 +};
@@ -25,38 +30,72 @@ index d4190f9..38f288c 100644
 +		ios_stopInteractive();
 +}
 +
++/* The parent is a cancellable thread. Keep its streams alive until each
++ * command it launched has finished cleanup. Managed JS commands must unwind
++ * on their own execution thread. */
++static void ios_cancel_children(void *context)
++{
++	struct ios_pipeline_state *group = context;
++	int i;
++
++	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
++	for (i = group->count - 1; i >= 0; --i) {
++		struct ios_child child = group->children[i];
++		pthread_t thread = ios_getThreadId(child.pid);
++		if (thread && thread != (pthread_t)-1 && !child.managed)
++			pthread_cancel(thread);
++	}
++	for (i = group->count - 1; i >= 0; --i)
++		ios_waitpid(group->children[i].pid);
++}
++
++static void ios_cancel_pipeline(void *context)
++{
++	struct ios_pipeline_state *pipeline = context;
++	ios_cancel_children(pipeline);
++	free(pipeline->children);
++}
++
 +static int ios_run_external(char **argv, int flags)
 +{
 +	int interactive = ios_storeInteractive();
-+	pid_t pid;
++	struct ios_pipeline_state *pipeline = flags & EV_IOS_PIPE ? ios_current_pipeline : NULL;
++	struct ios_child child;
++	const char *name = strrchr(argv[0], '/');
++	int cancel_state;
 +
-+	if (flags & EV_IOS_PIPE) {
-+		struct ios_pipeline_state *pipeline = ios_current_pipeline;
++	name = name ? name + 1 : argv[0];
++	child.managed = !strcasecmp(name, "node") || !strcasecmp(name, "npm") ||
++		!strcasecmp(name, "pnpm") || !strcasecmp(name, "serverctl");
++	if (pipeline && pipeline->count == pipeline->capacity) {
++		int capacity = pipeline->capacity ? pipeline->capacity * 2 : 4;
++		struct ios_child *children = realloc(pipeline->children, sizeof(*children) * capacity);
++		if (!children)
++			sh_error("Out of memory");
++		pipeline->children = children;
++		pipeline->capacity = capacity;
++	}
 +
-+		pid = ios_fork();
-+		ios_execv(argv[0], argv);
-+		while (ios_getThreadId(pid) == (pthread_t)-1)
-+			usleep(100);
-+		if (pipeline != NULL) {
-+			if (pipeline->count == pipeline->capacity) {
-+				int capacity = pipeline->capacity ? pipeline->capacity * 2 : 4;
-+				pid_t *pids = realloc(pipeline->pids, sizeof(*pids) * capacity);
-+
-+				if (pids == NULL)
-+					sh_error("Out of memory");
-+				pipeline->pids = pids;
-+				pipeline->capacity = capacity;
-+			}
-+			pipeline->pids[pipeline->count++] = pid;
-+		} else {
-+			ios_waitpid(pid);
-+		}
++	/* Never interrupt the PID reservation / thread registration pair. */
++	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
++	child.pid = ios_fork();
++	ios_execv(argv[0], argv);
++	while (ios_getThreadId(child.pid) == (pthread_t)-1)
++		usleep(100);
++	if (pipeline) {
++		pipeline->children[pipeline->count++] = child;
++		pthread_cleanup_push(ios_cancel_pipeline, pipeline);
++		pthread_setcancelstate(cancel_state, NULL);
++		pthread_testcancel();
++		pthread_cleanup_pop(0);
 +		return 0;
 +	}
 +
-+	pid = ios_fork();
-+	ios_execv(argv[0], argv);
-+	ios_waitpid(pid);
++	struct ios_pipeline_state single = { &child, 1, 1 };
++	pthread_cleanup_push(ios_cancel_children, &single);
++	pthread_setcancelstate(cancel_state, NULL);
++	ios_waitpid(child.pid);
++	pthread_cleanup_pop(0);
 +	ios_restore_interactive(interactive);
 +	return ios_getCommandStatus();
 +}
@@ -65,7 +104,19 @@ index d4190f9..38f288c 100644
  
  char *commandname;
  int exitstatus;			/* exit status of last command */
-@@ -545,6 +601,58 @@ expredir(union node *n)
+@@ -481,6 +576,11 @@ evalsubshell(union node *n, int flags)
+ 		forkreset();
+ 		goto nofork;
+ 	}
++#ifdef __APPLE__
++	/* ios_system's fork reserves a PID until an exec registers its thread.
++	 * A real fork's child branch never runs here, so that lock would leak. */
++	sh_error("background jobs and forked subshells are unsupported on iOS");
++#endif
+ 	jp = makejob(n, 1);
+ 	if (forkshell(jp, n, backgnd) == 0) {
+ 		flags |= EV_EXIT;
+@@ -545,6 +645,63 @@ expredir(union node *n)
  STATIC int
  evalpipe(union node *n, int flags)
  {
@@ -80,6 +131,9 @@ index d4190f9..38f288c 100644
 +	int i;
 +	struct ios_pipeline_state pipeline = { 0 };
 +	struct ios_pipeline_state *previous_pipeline;
++
++	if (n->npipe.backgnd)
++		sh_error("background pipelines are unsupported on iOS");
 +
 +	for (lp = n->npipe.cmdlist; lp; lp = lp->next)
 +		command_count++;
@@ -108,23 +162,25 @@ index d4190f9..38f288c 100644
 +	}
 +	evaltree(commands[0]->n, flags | EV_IOS_PIPE);
 +	ios_current_pipeline = previous_pipeline;
++	free(commands);
++	pthread_cleanup_push(ios_cancel_pipeline, &pipeline);
 +	if (status_pid_index >= 0) {
-+		ios_waitpid(pipeline.pids[status_pid_index]);
++		ios_waitpid(pipeline.children[status_pid_index].pid);
 +		status = ios_getCommandStatus();
 +	}
 +	for (i = 0; i < pipeline.count; i++) {
 +		if (i != status_pid_index)
-+			ios_waitpid(pipeline.pids[i]);
++			ios_waitpid(pipeline.children[i].pid);
 +	}
++	pthread_cleanup_pop(0);
 +	ios_restore_interactive(interactive);
-+	free(pipeline.pids);
-+	free(commands);
++	free(pipeline.children);
 +	return status;
 +#else
  	struct job *jp;
  	struct nodelist *lp;
  	int pipelen;
-@@ -597,6 +705,7 @@ evalpipe(union node *n, int flags)
+@@ -597,6 +754,7 @@ evalpipe(union node *n, int flags)
  	INTON;
  
  	return status;
@@ -132,7 +188,7 @@ index d4190f9..38f288c 100644
  }
  
  
-@@ -611,6 +720,32 @@ evalpipe(union node *n, int flags)
+@@ -611,6 +769,32 @@ evalpipe(union node *n, int flags)
  void
  evalbackcmd(union node *n, struct backcmd *result)
  {
@@ -165,7 +221,7 @@ index d4190f9..38f288c 100644
  	int pip[2];
  	struct job *jp;
  
-@@ -643,6 +778,7 @@ evalbackcmd(union node *n, struct backcmd *result)
+@@ -643,6 +827,7 @@ evalbackcmd(union node *n, struct backcmd *result)
  out:
  	TRACE(("evalbackcmd done: fd=%d buf=0x%x nleft=%d jp=0x%x\n",
  		result->fd, result->buf, result->nleft, result->jp));
@@ -173,7 +229,7 @@ index d4190f9..38f288c 100644
  }
  
  static struct strlist *fill_arglist(struct arglist *arglist,
-@@ -866,7 +1002,11 @@ bail:
+@@ -866,7 +1051,11 @@ bail:
  	if (cmdentry.cmdtype != CMDBUILTIN ||
  	    !(cmdentry.u.cmd->flags & BUILTIN_REGULAR)) {
  		path = unlikely(path) ? path : pathval();
@@ -185,7 +241,7 @@ index d4190f9..38f288c 100644
  	}
  
  	jp = NULL;
-@@ -874,13 +1014,22 @@ bail:
+@@ -874,13 +1063,22 @@ bail:
  	/* Execute the command. */
  	switch (cmdentry.cmdtype) {
  	case CMDUNKNOWN:
@@ -208,7 +264,7 @@ index d4190f9..38f288c 100644
  		/* Fork off a child process if necessary. */
  		if (!(flags & EV_EXIT) || have_traps()) {
  			INTOFF;
-@@ -889,6 +1038,7 @@ bail:
+@@ -889,6 +1087,7 @@ bail:
  		}
  		shellexec(argv, path, cmdentry.u.index);
  		/* NOTREACHED */
@@ -216,7 +272,7 @@ index d4190f9..38f288c 100644
  
  	case CMDBUILTIN:
  		if (evalbltin(cmdentry.u.cmd, argc, argv, flags) &&
-@@ -896,15 +1046,23 @@ bail:
+@@ -896,15 +1095,23 @@ bail:
  raise:
  			longjmp(handler->loc, 1);
  		}
@@ -240,7 +296,7 @@ index d4190f9..38f288c 100644
  	FORCEINTON;
  
  out:
-@@ -931,6 +1089,11 @@ evalbltin(const struct builtincmd *cmd, int argc, char **argv, int flags)
+@@ -931,6 +1138,11 @@ evalbltin(const struct builtincmd *cmd, int argc, char **argv, int flags)
  	struct jmploc jmploc;
  	int status;
  	int i;
@@ -252,7 +308,7 @@ index d4190f9..38f288c 100644
  
  	savecmdname = commandname;
  	savehandler = handler;
-@@ -942,8 +1105,31 @@ evalbltin(const struct builtincmd *cmd, int argc, char **argv, int flags)
+@@ -942,8 +1154,31 @@ evalbltin(const struct builtincmd *cmd, int argc, char **argv, int flags)
  	optptr = NULL;			/* initialize nextopt */
  	if (cmd == EVALCMD)
  		status = evalcmd(argc, argv, flags);
@@ -285,7 +341,7 @@ index d4190f9..38f288c 100644
  	flushall();
  	if (outerr(out1))
  		sh_warnx("%s: I/O error", commandname);
-@@ -1116,7 +1302,11 @@ execcmd(int argc, char **argv)
+@@ -1116,7 +1351,11 @@ execcmd(int argc, char **argv)
  		iflag = 0;		/* exit on error */
  		mflag = 0;
  		optschanged();
@@ -504,7 +560,7 @@ index b9adf76..9a35429 100644
  char *growstackto(size_t len);
  char *makestrspace(size_t, char *);
 diff --git a/src/redir.c b/src/redir.c
-index 895140c..1ea1640 100644
+index 895140c..8fbbb41 100644
 --- a/src/redir.c
 +++ b/src/redir.c
 @@ -141,11 +141,14 @@ redirect(union node *redir, int flags)
@@ -543,7 +599,27 @@ index 895140c..1ea1640 100644
  	if (err < 0)
  		goto err;
  
-@@ -362,11 +371,14 @@ popredir(int drop)
+@@ -330,6 +339,11 @@ openhere(union node *redir)
+ 		goto out;
+ 	}
+ 
++#ifdef __APPLE__
++	close(pip[0]);
++	close(pip[1]);
++	sh_error("here documents requiring fork are unsupported on iOS");
++#else
+ 	if (forkshell((struct job *)NULL, (union node *)NULL, FORK_NOJOB) == 0) {
+ 		close(pip[0]);
+ 		signal(SIGINT, SIG_IGN);
+@@ -342,6 +356,7 @@ openhere(union node *redir)
+ 		xwrite(pip[1], p, len);
+ 		_exit(0);
+ 	}
++#endif
+ out:
+ 	close(pip[1]);
+ 	return pip[0];
+@@ -362,11 +377,14 @@ popredir(int drop)
  	INTOFF;
  	rp = redirlist;
  	for (i = 0 ; i < 10 ; i++) {
@@ -558,7 +634,7 @@ index 895140c..1ea1640 100644
  		closed = drop ? 1 : update_closed_redirs(i, rp->renamed[i]);
  
  		switch (rp->renamed[i]) {
-@@ -380,6 +392,7 @@ popredir(int drop)
+@@ -380,6 +398,7 @@ popredir(int drop)
  			close(rp->renamed[i]);
  			break;
  		}
